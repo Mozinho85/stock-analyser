@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stock Loss & Gain Analyser</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0d1117;color:#e6edf3;font-family:Arial,sans-serif;font-size:14px}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:#161b22}
+::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
+select option{background:#161b22;color:#e6edf3}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useRef, useMemo, useCallback } = React;
+
+// ── CSV Parser ────────────────────────────────────────────────────────────
+function parseStockCSV(raw, filename) {
+  let text = raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw;
+  text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = text.split("\n").filter(l => l.trim());
+  if (lines.length < 2) return null;
+
+  function splitLine(line) {
+    const out = []; let cur = "", q = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === '"') { q = !q; continue; }
+      if (c === "," && !q) { out.push(cur.trim()); cur = ""; }
+      else cur += c;
+    }
+    out.push(cur.trim());
+    return out;
+  }
+  const N = s => { const v = parseFloat((s || "").replace(/,/g, "")); return isNaN(v) ? 0 : v; };
+
+  const hdr0 = splitLine(lines[0]);
+  const isPlainCSV = hdr0[0].toLowerCase().includes("category");
+
+  let meta = { site: "", manager: "", dates: "", periodLength: "" };
+  let dataStart = 0;
+
+  if (isPlainCSV) {
+    dataStart = 1;
+  } else {
+    for (let i = 0; i < Math.min(20, lines.length); i++) {
+      const f = splitLine(lines[i]);
+      const cell = f[0] || "";
+      if (cell.includes("Site :")) meta.site = cell.split(" : ")[1] || "";
+      if (cell.includes("Manager :")) meta.manager = cell.split(" : ")[1] || "";
+      if (cell.includes("From :")) meta.dates = cell.split("From : ")[1] || "";
+      if (cell.includes("Period Length :")) meta.periodLength = cell.split(" : ")[1] || "";
+      if ((f[0] || "").toLowerCase() === "category" && (f[1] || "").toLowerCase().includes("purchase")) {
+        dataStart = i + 2;
+        break;
+      }
+    }
+    if (dataStart === 0) dataStart = 17;
+  }
+
+  const products = [];
+  for (let r = dataStart; r < lines.length; r++) {
+    const f = splitLine(lines[r]);
+    if (!f[0] || !f[1]) continue;
+    if ((f[1] || "").toLowerCase() === "total") continue;
+    if ((f[0] || "").toLowerCase().includes("site total")) continue;
+    products.push({
+      category: f[0], name: f[1], unit: f[2] || "",
+      surplusQty: N(f[3]), surplusValue: N(f[4]), surplusCost: N(f[5]),
+      deficitQty: N(f[6]), deficitValue: N(f[7]), deficitCost: N(f[8]),
+      surplusPct: N(f[9]),
+      wastageQty: N(f[10]), wastageValue: N(f[11]), wastageCost: N(f[12]),
+      wastagePercent: N(f[13]),
+      totalValue: N(f[14]), totalCost: N(f[15]), yieldPct: N(f[16]),
+    });
+  }
+  if (!products.length) return null;
+
+  const cats = {};
+  products.forEach(p => {
+    if (!cats[p.category]) cats[p.category] = { sv: 0, dv: 0, wv: 0, items: [] };
+    cats[p.category].sv += p.surplusValue;
+    cats[p.category].dv += p.deficitValue;
+    cats[p.category].wv += p.wastageValue;
+    cats[p.category].items.push(p);
+  });
+
+  let label = filename.replace(/\.[^.]+$/, "").replace(/_/g, " ");
+  const wm = (filename || "").match(/_?w(\d+)/i);
+  if (wm) label = "Week " + wm[1];
+  else if (meta.dates) {
+    const parts = meta.dates.split(" to ");
+    if (parts[1]) label = parts[1].trim();
+  }
+
+  return { label, meta, products, cats };
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+const PAL = ["#58a6ff","#3fb950","#d29922","#f85149","#a371f7","#ffa657","#39d353","#ff7b72","#79c0ff","#56d364"];
+const gbp = v => "£" + Math.abs(v).toLocaleString("en-GB",{minimumFractionDigits:2,maximumFractionDigits:2});
+const sgn = v => (v>=0?"+£":"-£") + Math.abs(v).toLocaleString("en-GB",{minimumFractionDigits:2,maximumFractionDigits:2});
+const gc  = v => v>0?"#3fb950":v<0?"#f85149":"#8b949e";
+const pct = (v,mx) => mx>0 ? Math.min(100, Math.abs(v)/mx*100) : 0;
+
+const C = {
+  bg:"#0d1117", sf:"#161b22", s2:"#1c2333", bd:"#30363d",
+  tx:"#e6edf3", mu:"#8b949e", ga:"#3fb950", la:"#f85149", wa:"#d29922", ac:"#58a6ff"
+};
+
+// ── Shared style objects ──────────────────────────────────────────────────
+const ss = {
+  card: { background:C.sf, border:`1px solid ${C.bd}`, borderRadius:8 },
+  th: { textAlign:"left", padding:"7px 10px", borderBottom:`1px solid ${C.bd}`, color:C.mu,
+        fontFamily:"monospace", fontSize:9, letterSpacing:".06em", whiteSpace:"nowrap", background:C.s2 },
+  td: { padding:"6px 10px", borderBottom:`1px solid ${C.bd}`, fontFamily:"monospace", fontSize:11, whiteSpace:"nowrap" },
+  inp: { background:C.sf, border:`1px solid ${C.bd}`, color:C.tx, borderRadius:4,
+         padding:"5px 10px", fontSize:12, fontFamily:"monospace", outline:"none" },
+};
+
+// ── HBar ─────────────────────────────────────────────────────────────────
+function HBar({ value, max, color, label, valLabel }) {
+  return (
+    <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}>
+      <span style={{fontSize:9,color:C.mu,width:42,flexShrink:0,fontFamily:"monospace"}}>{label}</span>
+      <div style={{flex:1,height:6,background:C.s2,borderRadius:3,overflow:"hidden"}}>
+        <div style={{width:`${pct(value,max)}%`,height:"100%",background:color,borderRadius:3}} />
+      </div>
+      <span style={{fontSize:10,fontFamily:"monospace",width:62,textAlign:"right",color}}>{valLabel}</span>
+    </div>
+  );
+}
+
+// ── CatCard ───────────────────────────────────────────────────────────────
+function CatCard({ name, cat, maxS, maxD, maxW }) {
+  const [open, setOpen] = useState(false);
+  const net = cat.sv - cat.dv - cat.wv;
+  return (
+    <div style={{...ss.card, padding:12, cursor:"pointer", borderColor:open?C.ac:C.bd}} onClick={()=>setOpen(o=>!o)}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:9}}>
+        <span style={{fontSize:13,fontWeight:600}}>{name}</span>
+        <span>
+          <span style={{fontFamily:"monospace",fontSize:12,fontWeight:700,color:gc(net)}}>{sgn(net)}</span>
+          <span style={{color:C.mu,fontSize:10,marginLeft:5,display:"inline-block",transform:open?"rotate(180deg)":"none",transition:"transform .2s"}}>▼</span>
+        </span>
+      </div>
+      <HBar value={cat.sv} max={maxS} color={C.ga} label="SURPLUS" valLabel={gbp(cat.sv)} />
+      <HBar value={cat.dv} max={maxD} color={C.la} label="DEFICIT" valLabel={gbp(cat.dv)} />
+      <HBar value={cat.wv} max={maxW} color={C.wa} label="WASTAGE" valLabel={gbp(cat.wv)} />
+      {open && (
+        <div style={{marginTop:10,borderTop:`1px solid ${C.bd}`,paddingTop:10,overflowX:"auto"}}>
+          <table style={{width:"100%",borderCollapse:"collapse"}}>
+            <thead><tr>
+              {["PRODUCT","SUR £","DEF £","WASTE £","NET £","YIELD %"].map(h=>(
+                <th key={h} style={ss.th}>{h}</th>
+              ))}
+            </tr></thead>
+            <tbody>
+              {cat.items.map((p,i) => {
+                const pn = p.surplusValue - p.deficitValue - p.wastageValue;
+                return (
+                  <tr key={i}>
+                    <td style={{...ss.td,fontFamily:"Arial,sans-serif",maxWidth:180,overflow:"hidden",textOverflow:"ellipsis"}} title={p.name}>{p.name}</td>
+                    <td style={{...ss.td,color:C.ga}}>{p.surplusValue>0?gbp(p.surplusValue):"—"}</td>
+                    <td style={{...ss.td,color:C.la}}>{p.deficitValue>0?gbp(p.deficitValue):"—"}</td>
+                    <td style={{...ss.td,color:C.wa}}>{p.wastageValue>0?gbp(p.wastageValue):"—"}</td>
+                    <td style={{...ss.td,color:gc(pn),fontWeight:700}}>{sgn(pn)}</td>
+                    <td style={{...ss.td,color:C.mu}}>{p.yieldPct?p.yieldPct.toFixed(1)+"%":"—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── PeriodLineChart ───────────────────────────────────────────────────────
+function PeriodLineChart({ files }) {
+  if (files.length < 1) return null;
+  const nets = files.map(f => {
+    let sv=0,dv=0,wv=0;
+    f.products.forEach(p=>{sv+=p.surplusValue;dv+=p.deficitValue;wv+=p.wastageValue;});
+    return sv-dv-wv;
+  });
+  const W=600, H=130, px=50;
+  const mn=Math.min(...nets), mx=Math.max(...nets);
+  const rng=Math.max(Math.abs(mx-mn),1);
+  const cx=i=>px+(i/Math.max(files.length-1,1))*(W-px*2);
+  const cy=v=>px+(1-(v-mn)/rng)*(H-px*2);
+  const pts=files.map((_,i)=>`${cx(i).toFixed(1)},${cy(nets[i]).toFixed(1)}`).join(" ");
+  const zy=cy(0);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{width:"100%",maxWidth:W,overflow:"visible"}}>
+      {zy>=px&&zy<=H-px&&<line x1={px} y1={zy.toFixed(1)} x2={W-px} y2={zy.toFixed(1)} stroke={C.bd} strokeDasharray="4,3"/>}
+      {files.length>1&&<polyline points={pts} fill="none" stroke={C.ac} strokeWidth="2"/>}
+      {files.map((fi,i)=>(
+        <g key={i}>
+          <circle cx={cx(i).toFixed(1)} cy={cy(nets[i]).toFixed(1)} r="5" fill={gc(nets[i])} stroke={C.s2} strokeWidth="2"/>
+          <text x={cx(i).toFixed(1)} y={(cy(nets[i])-10).toFixed(1)} textAnchor="middle" fill={gc(nets[i])} fontSize="10" fontFamily="monospace">{sgn(nets[i])}</text>
+          <text x={cx(i).toFixed(1)} y={H-3} textAnchor="middle" fill={C.mu} fontSize="9" fontFamily="Arial">{fi.label}</text>
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+// ── App ───────────────────────────────────────────────────────────────────
+function App() {
+  const [files, setFiles]       = useState([]);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [tab, setTab]           = useState("overview");
+  const [error, setError]       = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  const [search, setSearch]     = useState("");
+  const [catFilter, setCatFilter] = useState("");
+  const fileRef = useRef();
+
+  const handleFiles = useCallback((fileList) => {
+    setError("");
+    Array.from(fileList).forEach(file => {
+      const reader = new FileReader();
+      reader.onload = e => {
+        try {
+          const parsed = parseStockCSV(e.target.result, file.name);
+          if (!parsed) { setError("Could not parse: " + file.name + ". Ensure it is a Stock Loss Gain Cost CSV export."); return; }
+          setFiles(prev => {
+            const next = [...prev, {...parsed, color: PAL[prev.length % PAL.length]}];
+            setActiveIdx(next.length - 1);
+            return next;
+          });
+        } catch(err) { setError("Error reading " + file.name + ": " + err.message); }
+      };
+      reader.onerror = () => setError("Could not read: " + file.name);
+      reader.readAsText(file);
+    });
+  }, []);
+
+  const removeFile = useCallback(i => {
+    setFiles(prev => {
+      const next = prev.filter((_,j)=>j!==i);
+      setActiveIdx(idx => Math.max(0, Math.min(idx, next.length-1)));
+      return next;
+    });
+  }, []);
+
+  // Full lookup grid
+  const fullLookup = useMemo(() => {
+    if (!files.length) return { rows:[], periods:[] };
+    const periods = files.map(f=>f.label);
+    const map = {};
+    files.forEach((f,fi) => {
+      f.products.forEach(p => {
+        const key = p.category + "||" + p.name;
+        if (!map[key]) map[key] = { category:p.category, name:p.name, periods:{} };
+        map[key].periods[fi] = { net: p.surplusValue-p.deficitValue-p.wastageValue, netQty: p.surplusQty-p.deficitQty };
+      });
+    });
+    const rows = Object.values(map).sort((a,b)=>a.category.localeCompare(b.category)||a.name.localeCompare(b.name));
+    return { rows, periods };
+  }, [files]);
+
+  // Category summary across all periods
+  const catSummary = useMemo(() => {
+    const cats = {};
+    files.forEach((f,fi) => {
+      Object.entries(f.cats).forEach(([name,cat]) => {
+        if (!cats[name]) cats[name] = { total:0, byPeriod:{} };
+        const net = cat.sv-cat.dv-cat.wv;
+        cats[name].total += net;
+        cats[name].byPeriod[fi] = net;
+      });
+    });
+    return cats;
+  }, [files]);
+
+  const allCatNames = useMemo(()=>[...new Set(files.flatMap(f=>Object.keys(f.cats)))].sort(),[files]);
+
+  const srchLow = search.toLowerCase();
+  const filteredRows = useMemo(()=>fullLookup.rows.filter(r=>{
+    if (catFilter && r.category!==catFilter) return false;
+    if (srchLow && !r.name.toLowerCase().includes(srchLow) && !r.category.toLowerCase().includes(srchLow)) return false;
+    return true;
+  }),[fullLookup.rows, catFilter, srchLow]);
+
+  // ── Empty state ──────────────────────────────────────────────────────────
+  if (!files.length) return (
+    <div style={{background:C.bg,minHeight:"100vh",color:C.tx,display:"flex",flexDirection:"column"}}>
+      <div style={{background:C.sf,borderBottom:`1px solid ${C.bd}`,padding:"12px 20px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+        <span style={{fontFamily:"monospace",fontSize:13,color:C.mu}}><b style={{color:C.ac}}>//</b> STOCK LOSS & GAIN ANALYSER</span>
+      </div>
+      <div style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:20,padding:32}}>
+        {error && <div style={{background:"rgba(248,81,73,.1)",border:"1px solid #f85149",borderRadius:6,padding:"10px 14px",fontSize:12,color:"#f85149",fontFamily:"monospace",maxWidth:460,width:"100%"}}>{error}</div>}
+        <div
+          style={{border:`2px dashed ${dragOver?C.ac:C.bd}`,borderRadius:12,padding:"48px 60px",cursor:"pointer",background:dragOver?"rgba(88,166,255,.08)":"transparent",textAlign:"center",maxWidth:460,width:"100%"}}
+          onDragOver={e=>{e.preventDefault();setDragOver(true)}}
+          onDragLeave={()=>setDragOver(false)}
+          onDrop={e=>{e.preventDefault();setDragOver(false);handleFiles(e.dataTransfer.files)}}
+          onClick={()=>fileRef.current.click()}
+        >
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#8b949e" strokeWidth="1.5" style={{marginBottom:12}}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"/>
+          </svg>
+          <div style={{fontSize:18,fontWeight:600,marginBottom:8}}>Drop CSV Files Here</div>
+          <div style={{color:C.mu,fontSize:13,lineHeight:1.7}}>
+            Upload your weekly Stock Loss & Gain Cost CSV exports.<br/>
+            <span style={{color:C.ac}}>Click to browse · Multiple files to compare periods.</span>
+          </div>
+        </div>
+        <div style={{background:C.sf,border:`1px solid ${C.bd}`,borderRadius:8,padding:"12px 18px",maxWidth:460,width:"100%",fontSize:12,color:C.mu,lineHeight:1.8,textAlign:"center"}}>
+          <b style={{color:C.tx}}>To export:</b> Open the Stock Loss Gain Cost report → Save As → <b style={{color:C.tx}}>CSV (comma separated)</b><br/>
+          Upload one file per period (week/fortnight) to compare trends.
+        </div>
+        <input ref={fileRef} type="file" multiple style={{display:"none"}} onChange={e=>handleFiles(e.target.files)} />
+      </div>
+    </div>
+  );
+
+  const f = files[activeIdx] || files[0];
+  const catNames = Object.keys(f.cats);
+  let sv=0,dv=0,wv=0;
+  f.products.forEach(p=>{sv+=p.surplusValue;dv+=p.deficitValue;wv+=p.wastageValue;});
+  const net = sv-dv-wv;
+  const maxS = Math.max(...catNames.map(c=>f.cats[c].sv),1);
+  const maxD = Math.max(...catNames.map(c=>f.cats[c].dv),1);
+  const maxW = Math.max(...catNames.map(c=>f.cats[c].wv),1);
+  const maxCN = Math.max(...catNames.map(c=>Math.abs(f.cats[c].sv-f.cats[c].dv-f.cats[c].wv)),1);
+
+  const TABS = [["overview","Period View"],["lookup","Full Lookup"],["trend","Category Trend"],["products","Product Search"]];
+
+  return (
+    <div style={{background:C.bg,minHeight:"100vh",color:C.tx,fontFamily:"Arial,sans-serif",fontSize:14}}>
+
+      {/* Header */}
+      <div style={{background:C.sf,borderBottom:`1px solid ${C.bd}`,padding:"12px 20px",display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
+        <span style={{fontFamily:"monospace",fontSize:13,color:C.mu}}>
+          <b style={{color:C.ac}}>//</b> STOCK LOSS & GAIN ANALYSER
+          {f.meta?.site && <span style={{color:C.s2,fontSize:11}}> &nbsp; {f.meta.site}</span>}
+        </span>
+        <label style={{display:"inline-flex",alignItems:"center",gap:7,background:C.s2,border:`1px solid ${C.bd}`,borderRadius:6,padding:"7px 13px",cursor:"pointer",fontSize:12,fontFamily:"monospace",color:C.tx}}>
+          + Add Period
+          <input type="file" multiple style={{display:"none"}} onChange={e=>handleFiles(e.target.files)} />
+        </label>
+      </div>
+
+      <div style={{maxWidth:1320,margin:"0 auto",padding:"18px 20px"}}>
+        {error && <div style={{background:"rgba(248,81,73,.1)",border:"1px solid #f85149",borderRadius:6,padding:"10px 14px",fontSize:12,color:"#f85149",marginBottom:12,fontFamily:"monospace"}}>{error}</div>}
+
+        {/* Period chips */}
+        <div style={{display:"flex",flexWrap:"wrap",gap:7,marginBottom:16}}>
+          {files.map((fi,i)=>(
+            <div key={i}
+              style={{display:"flex",alignItems:"center",gap:6,background:i===activeIdx?"rgba(88,166,255,.1)":C.sf,border:`1px solid ${i===activeIdx?C.ac:C.bd}`,borderRadius:4,padding:"4px 9px",cursor:"pointer",fontSize:11,fontFamily:"monospace",color:i===activeIdx?C.ac:C.tx,maxWidth:220}}
+              onClick={()=>setActiveIdx(i)}>
+              <span style={{width:7,height:7,borderRadius:"50%",background:fi.color,flexShrink:0,display:"inline-block"}}/>
+              <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{fi.label}</span>
+              <span style={{color:C.mu,marginLeft:3,fontSize:16,lineHeight:1,flexShrink:0}}
+                onClick={e=>{e.stopPropagation();removeFile(i);}}>×</span>
+            </div>
+          ))}
+        </div>
+
+        {/* Tabs */}
+        <div style={{display:"flex",gap:2,background:C.sf,border:`1px solid ${C.bd}`,borderRadius:6,padding:3,width:"fit-content",marginBottom:16}}>
+          {TABS.map(([t,l])=>(
+            <div key={t} style={{padding:"5px 14px",borderRadius:4,fontSize:12,cursor:"pointer",color:tab===t?C.tx:C.mu,background:tab===t?C.s2:"transparent",fontFamily:"monospace"}}
+              onClick={()=>setTab(t)}>{l}</div>
+          ))}
+        </div>
+
+        {/* ── PERIOD VIEW ── */}
+        {tab==="overview" && <>
+          {/* Meta banner */}
+          {f.meta?.dates && (
+            <div style={{...ss.card,padding:"10px 16px",marginBottom:14,display:"flex",flexWrap:"wrap",gap:"10px 24px"}}>
+              {[["SITE",f.meta.site],["MANAGER",f.meta.manager],["PERIOD",f.meta.dates],["LENGTH",f.meta.periodLength]].filter(([,v])=>v).map(([l,v])=>(
+                <div key={l}><div style={{fontSize:9,fontFamily:"monospace",color:C.mu,letterSpacing:".08em",marginBottom:2}}>{l}</div><div style={{fontSize:13,fontWeight:500}}>{v}</div></div>
+              ))}
+            </div>
+          )}
+
+          {/* KPIs */}
+          <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:12,marginBottom:16}}>
+            {[
+              [C.ga,"SURPLUS VALUE",gbp(sv),f.products.filter(p=>p.surplusValue>0).length+" in surplus"],
+              [C.la,"DEFICIT VALUE",gbp(dv),f.products.filter(p=>p.deficitValue>0).length+" in deficit"],
+              [C.wa,"WASTAGE VALUE",gbp(wv),f.products.filter(p=>p.wastageValue>0).length+" with wastage"],
+              [C.ac,"NET POSITION",sgn(net),net>=0?"Overall surplus":"Overall deficit"],
+            ].map(([col,lbl,val,sub])=>(
+              <div key={lbl} style={{...ss.card,padding:"13px 15px",borderTop:`2px solid ${col}`}}>
+                <div style={{fontSize:9,fontFamily:"monospace",color:C.mu,letterSpacing:".1em",marginBottom:5}}>{lbl}</div>
+                <div style={{fontSize:22,fontWeight:700,fontFamily:"monospace",color:col}}>{val}</div>
+                <div style={{fontSize:10,color:C.mu,marginTop:2}}>{sub}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Category charts */}
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:14,marginBottom:14}}>
+            <div style={{...ss.card,padding:15}}>
+              <div style={{fontSize:10,fontFamily:"monospace",color:C.mu,marginBottom:12}}>SURPLUS VS DEFICIT BY CATEGORY</div>
+              {catNames.map(n=>{
+                const c=f.cats[n]; const short=n.length>16?n.slice(0,15)+"…":n;
+                return (
+                  <div key={n} style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}>
+                    <span style={{fontSize:10,color:C.mu,width:108,flexShrink:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",fontFamily:"monospace"}} title={n}>{short}</span>
+                    <div style={{flex:1,height:14,background:C.s2,borderRadius:3,overflow:"hidden",display:"flex",gap:1}}>
+                      <div style={{width:`${pct(c.sv,maxS)}%`,background:C.ga,height:"100%",minWidth:0}}/>
+                      <div style={{width:`${pct(c.dv,maxD)}%`,background:C.la,height:"100%",minWidth:0}}/>
+                    </div>
+                    <span style={{fontSize:10,fontFamily:"monospace",width:62,textAlign:"right",color:C.ga}}>{gbp(c.sv)}</span>
+                  </div>
+                );
+              })}
+              <div style={{display:"flex",gap:14,marginTop:8,fontSize:10,fontFamily:"monospace",color:C.mu}}>
+                <span><span style={{color:C.ga}}>■</span> Surplus</span>
+                <span><span style={{color:C.la}}>■</span> Deficit</span>
+              </div>
+            </div>
+            <div style={{...ss.card,padding:15}}>
+              <div style={{fontSize:10,fontFamily:"monospace",color:C.mu,marginBottom:12}}>NET POSITION BY CATEGORY</div>
+              {catNames.map(n=>{
+                const cnet=f.cats[n].sv-f.cats[n].dv-f.cats[n].wv; const short=n.length>16?n.slice(0,15)+"…":n;
+                return (
+                  <div key={n} style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}>
+                    <span style={{fontSize:10,color:C.mu,width:108,flexShrink:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",fontFamily:"monospace"}} title={n}>{short}</span>
+                    <div style={{flex:1,height:14,background:C.s2,borderRadius:3,overflow:"hidden"}}>
+                      <div style={{width:`${pct(cnet,maxCN)}%`,background:gc(cnet),height:"100%"}}/>
+                    </div>
+                    <span style={{fontSize:10,fontFamily:"monospace",width:70,textAlign:"right",color:gc(cnet)}}>{sgn(cnet)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Category cards */}
+          <div style={{fontSize:10,fontFamily:"monospace",color:C.mu,letterSpacing:".1em",marginBottom:10,display:"flex",alignItems:"center",gap:8}}>
+            By Category — click to expand<div style={{flex:1,height:1,background:C.bd}}/>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(280px,1fr))",gap:12,marginBottom:16}}>
+            {catNames.map(n=><CatCard key={n} name={n} cat={f.cats[n]} maxS={maxS} maxD={maxD} maxW={maxW}/>)}
+          </div>
+        </>}
+
+        {/* ── FULL LOOKUP ── */}
+        {tab==="lookup" && <>
+          <div style={{display:"flex",gap:8,marginBottom:14,flexWrap:"wrap",alignItems:"center"}}>
+            <select style={ss.inp} value={catFilter} onChange={e=>setCatFilter(e.target.value)}>
+              <option value="">All Categories</option>
+              {allCatNames.map(c=><option key={c}>{c}</option>)}
+            </select>
+            <input style={{...ss.inp,width:200,fontFamily:"Arial,sans-serif"}} placeholder="Search product…" value={search} onChange={e=>setSearch(e.target.value)}/>
+            <span style={{fontSize:11,color:C.mu,fontFamily:"monospace"}}>{filteredRows.length} products</span>
+          </div>
+          <div style={{...ss.card,overflow:"hidden",marginBottom:16}}>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse"}}>
+                <thead><tr>
+                  <th style={{...ss.th,width:100}}>CATEGORY</th>
+                  <th style={{...ss.th,minWidth:160}}>PRODUCT</th>
+                  <th style={{...ss.th,textAlign:"right"}}>TOTAL NET</th>
+                  {fullLookup.periods.map((p,i)=>(
+                    <th key={i} style={{...ss.th,textAlign:"right",color:files[i]?.color||C.mu}}>{p}</th>
+                  ))}
+                </tr></thead>
+                <tbody>
+                  {filteredRows.map((r,ri)=>{
+                    const totalNet = Object.values(r.periods).reduce((a,p)=>a+p.net,0);
+                    return (
+                      <tr key={ri} style={{background:ri%2===0?"":"rgba(255,255,255,.02)"}}>
+                        <td style={{...ss.td,color:C.mu,fontSize:10}}>{r.category}</td>
+                        <td style={{...ss.td,fontFamily:"Arial,sans-serif",maxWidth:180,overflow:"hidden",textOverflow:"ellipsis"}} title={r.name}>{r.name}</td>
+                        <td style={{...ss.td,fontFamily:"monospace",fontWeight:700,color:gc(totalNet),textAlign:"right"}}>{sgn(totalNet)}</td>
+                        {fullLookup.periods.map((_,i)=>{
+                          const pd=r.periods[i]; const v=pd?pd.net:null;
+                          return <td key={i} style={{...ss.td,textAlign:"right",color:v===null?C.mu:gc(v)}}>{v===null?"—":sgn(v)}</td>;
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>}
+
+        {/* ── CATEGORY TREND ── */}
+        {tab==="trend" && <>
+          {files.length<2&&<div style={{background:"rgba(88,166,255,.08)",border:`1px solid ${C.ac}`,borderRadius:6,padding:"10px 14px",fontSize:12,color:C.ac,marginBottom:12,fontFamily:"monospace"}}>Upload at least 2 periods to see trends.</div>}
+          <div style={{...ss.card,padding:15,marginBottom:14}}>
+            <div style={{fontSize:10,fontFamily:"monospace",color:C.mu,marginBottom:14}}>OVERALL NET POSITION BY PERIOD</div>
+            <PeriodLineChart files={files}/>
+          </div>
+          <div style={{fontSize:10,fontFamily:"monospace",color:C.mu,letterSpacing:".1em",marginBottom:10,display:"flex",alignItems:"center",gap:8}}>Category Net by Period<div style={{flex:1,height:1,background:C.bd}}/></div>
+          <div style={{...ss.card,overflow:"hidden",marginBottom:16}}>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse"}}>
+                <thead><tr>
+                  <th style={{...ss.th,minWidth:140}}>CATEGORY</th>
+                  <th style={{...ss.th,textAlign:"right"}}>PERIOD TOTAL</th>
+                  {files.map((fi,i)=><th key={i} style={{...ss.th,textAlign:"right",color:fi.color}}>{fi.label}</th>)}
+                </tr></thead>
+                <tbody>
+                  {allCatNames.map((name,ri)=>{
+                    const total=catSummary[name]?.total||0;
+                    return (
+                      <tr key={name} style={{background:ri%2===0?"":"rgba(255,255,255,.02)"}}>
+                        <td style={{...ss.td,fontWeight:600}}>{name}</td>
+                        <td style={{...ss.td,fontFamily:"monospace",fontWeight:700,color:gc(total),textAlign:"right"}}>{sgn(total)}</td>
+                        {files.map((_,i)=>{
+                          const v=catSummary[name]?.byPeriod[i];
+                          return <td key={i} style={{...ss.td,textAlign:"right",color:v===undefined?C.mu:gc(v)}}>{v===undefined?"—":sgn(v)}</td>;
+                        })}
+                      </tr>
+                    );
+                  })}
+                  <tr style={{borderTop:`2px solid ${C.bd}`}}>
+                    <td style={{...ss.td,fontWeight:700}}>SITE TOTAL</td>
+                    <td style={{...ss.td,fontFamily:"monospace",fontWeight:700,color:gc(Object.values(catSummary).reduce((a,c)=>a+c.total,0)),textAlign:"right"}}>
+                      {sgn(Object.values(catSummary).reduce((a,c)=>a+c.total,0))}
+                    </td>
+                    {files.map((fi,i)=>{
+                      let t=0; fi.products.forEach(p=>{t+=p.surplusValue-p.deficitValue-p.wastageValue;});
+                      return <td key={i} style={{...ss.td,fontFamily:"monospace",fontWeight:700,color:gc(t),textAlign:"right"}}>{sgn(t)}</td>;
+                    })}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>}
+
+        {/* ── PRODUCT SEARCH ── */}
+        {tab==="products" && <>
+          <div style={{display:"flex",gap:8,marginBottom:14,flexWrap:"wrap",alignItems:"center"}}>
+            <select style={ss.inp} value={catFilter} onChange={e=>setCatFilter(e.target.value)}>
+              <option value="">All Categories</option>
+              {allCatNames.map(c=><option key={c}>{c}</option>)}
+            </select>
+            <input style={{...ss.inp,width:220,fontFamily:"Arial,sans-serif"}} placeholder="Search product…" value={search} onChange={e=>setSearch(e.target.value)}/>
+            <span style={{fontSize:11,color:C.mu,fontFamily:"monospace"}}>{filteredRows.length} products</span>
+          </div>
+          <div style={{...ss.card,overflow:"hidden",marginBottom:16}}>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",borderCollapse:"collapse"}}>
+                <thead><tr>
+                  <th style={{...ss.th,width:100}}>CATEGORY</th>
+                  <th style={{...ss.th,minWidth:160}}>PRODUCT</th>
+                  <th style={{...ss.th,textAlign:"right"}}>TOTAL NET £</th>
+                  {fullLookup.periods.map((p,i)=>(
+                    <th key={i} style={{...ss.th,textAlign:"right",color:files[i]?.color||C.mu}}>{p} net qty</th>
+                  ))}
+                </tr></thead>
+                <tbody>
+                  {filteredRows.map((r,ri)=>{
+                    const totalNet=Object.values(r.periods).reduce((a,p)=>a+p.net,0);
+                    return (
+                      <tr key={ri} style={{background:ri%2===0?"":"rgba(255,255,255,.02)"}}>
+                        <td style={{...ss.td,color:C.mu,fontSize:10}}>{r.category}</td>
+                        <td style={{...ss.td,fontFamily:"Arial,sans-serif",maxWidth:190,overflow:"hidden",textOverflow:"ellipsis"}} title={r.name}>{r.name}</td>
+                        <td style={{...ss.td,fontFamily:"monospace",fontWeight:700,color:gc(totalNet),textAlign:"right"}}>{sgn(totalNet)}</td>
+                        {fullLookup.periods.map((_,i)=>{
+                          const pd=r.periods[i]; const qty=pd?pd.netQty:null;
+                          return <td key={i} style={{...ss.td,textAlign:"right",color:qty===null?C.mu:gc(qty)}}>{qty===null?"—":qty>0?"+"+qty.toFixed(2):qty.toFixed(2)}</td>;
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>}
+
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
